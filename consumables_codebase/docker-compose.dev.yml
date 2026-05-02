@@ -1,0 +1,22 @@
+version: '3.8'
+services:
+  consumables-dev:
+    build: .
+    container_name: consumables_dev
+    ports:
+      - "8501:8501"
+    volumes:
+      - /mnt/e/WSL/db_export:/app/data/csv:ro
+      - ./data/db:/app/data/db
+      - ./data/logs:/app/data/logs
+      - ./.env:/app/.env
+      # 源码挂载（修改代码自动生效）
+      - ./frontend:/app/frontend
+      - ./analysis:/app/analysis
+      - ./llm:/app/llm
+      - ./config:/app/config
+      - ./pipeline:/app/pipeline
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - TZ=Asia/Shanghai

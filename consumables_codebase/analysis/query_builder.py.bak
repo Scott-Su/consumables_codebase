@@ -1,0 +1,151 @@
+from typing import Optional, List
+from analysis.db import query_df
+from config.settings import SUBCATEGORY_PARENT_ID, BRAND_PARENT_ID
+
+
+def get_all_categories() -> list:
+    df = query_df(
+        "SELECT DISTINCT name, code FROM t_sys_com_code WHERE parent_id=? ORDER BY name",
+        (SUBCATEGORY_PARENT_ID,)
+    )
+    return df.to_dict('records') if not df.empty else []
+
+
+def get_all_departments() -> list:
+    """获取所有部门列表"""
+    df = query_df(
+        "SELECT DISTINCT sqbmmc FROM t_ywsq_sqd "
+        "WHERE sqbmmc IS NOT NULL AND sqbmmc != '' AND ywlx=24 "
+        "ORDER BY sqbmmc"
+    )
+    return df['sqbmmc'].tolist() if not df.empty else []
+
+
+def get_category_code(category_name: str) -> Optional[int]:
+    df = query_df(
+        "SELECT code FROM t_sys_com_code WHERE parent_id=? AND name=?",
+        (SUBCATEGORY_PARENT_ID, category_name)
+    )
+    return int(df.iloc[0]['code']) if not df.empty else None
+
+
+def get_brand_name(brand_code: int) -> str:
+    df = query_df(
+        "SELECT name FROM t_sys_com_code WHERE parent_id=? AND code=?",
+        (BRAND_PARENT_ID, brand_code)
+    )
+    return df.iloc[0]['name'] if not df.empty else f"未知({brand_code})"
+
+
+# ══════════════════════════════════════════════════════════
+# 核心视图SQL（正确的出库逻辑）
+# ══════════════════════════════════════════════════════════
+
+def _approved_apply_cte() -> str:
+    return """
+    -- 每个申请单最新审批记录
+    latest_shjl AS (
+        SELECT sqdid, MAX(shsj) AS last_shsj,
+        MAX(CASE WHEN shsj = ( SELECT MAX(s2.shsj) FROM t_ywsq_shjl s2 WHERE s2.sqdid = t_ywsq_shjl.sqdid ) THEN czlx ELSE NULL END) AS last_czlx
+        FROM t_ywsq_shjl GROUP BY sqdid
+    ),
+    -- 最终审批通过的出库申请
+    approved_apply AS (
+        SELECT s.id AS apply_id, s.sqr AS applicant, s.jyr AS actual_user, s.sqbmmc AS department,
+        s.sbclsj AS apply_time,  -- 【修改点】改为 sbclsj
+        s.sqyy AS reason, s.zjly AS apply_desc, s.bz AS remark, s.sl AS apply_qty,
+        ck.sl AS actual_qty,
+        CASE WHEN s.gg != '' AND s.gg != ck.gg THEN CAST(s.gg AS INTEGER) ELSE CAST(ck.gg AS INTEGER) END AS final_gg,
+        ck.name AS category_code,
+        ls.last_shsj AS out_time,
+        ck.rkdid AS batch_id
+        FROM t_ywsq_sqd s
+        JOIN t_ywsq_ckd ck ON ck.sqdid = s.id
+        JOIN latest_shjl ls ON ls.sqdid = s.id AND ls.last_czlx = 'PASS'
+        WHERE s.ywlx = 24 AND s.gg != '' AND s.gg IS NOT NULL
+    ) """
+
+
+def build_apply_query(
+    category_codes: List[int] = None,
+    department: str = None,
+    departments: List[str] = None,
+    user: str = None,
+    start_date: str = None,
+    end_date: str = None,
+    exclude_depts: List[str] = None,
+    limit: int = 5000,
+) -> tuple:
+    """
+    构建已审批通过的领用查询SQL。
+    返回 (sql, params)
+    """
+    conditions = []
+    params = [BRAND_PARENT_ID, SUBCATEGORY_PARENT_ID]
+
+    if category_codes:
+        ph = ",".join("?" * len(category_codes))
+        conditions.append(f"aa.category_code IN ({ph})")
+        params.extend(category_codes)
+
+    if department:
+        conditions.append("aa.department LIKE ?")
+        params.append(f"%{department}%")
+
+    if departments:
+        ph = ",".join("?" * len(departments))
+        conditions.append(f"aa.department IN ({ph})")
+        params.extend(departments)
+
+    if user:
+        conditions.append("(aa.applicant LIKE ? OR aa.actual_user LIKE ?)")
+        params.extend([f"%{user}%", f"%{user}%"])
+
+    if start_date:
+        conditions.append("aa.out_time >= ?")
+        params.append(start_date)
+
+    if end_date:
+        conditions.append("aa.out_time <= ?")
+        params.append(end_date + " 23:59:59")
+
+    if exclude_depts:
+        for d in exclude_depts:
+            conditions.append("aa.department NOT LIKE ?")
+            params.append(f"%{d}%")
+
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    cte = _approved_apply_cte()
+
+    sql = f"""
+    WITH {cte}
+    SELECT
+        aa.apply_id,
+        aa.applicant,
+        aa.actual_user,
+        aa.department,
+        aa.apply_time,
+        aa.out_time,
+        aa.reason,
+        aa.apply_desc,
+        aa.remark,
+        aa.apply_qty,
+        aa.actual_qty,
+        aa.final_gg         AS brand_code,
+        aa.category_code,
+        c_cat.name          AS category_name,
+        c_brand.name        AS brand_name,
+        b.rkrq              AS in_stock_date
+    FROM approved_apply aa
+    LEFT JOIN t_sys_com_code c_brand
+        ON c_brand.code = aa.final_gg   AND c_brand.parent_id = ?
+    LEFT JOIN t_sys_com_code c_cat
+        ON c_cat.code   = aa.category_code AND c_cat.parent_id = ?
+    LEFT JOIN t_sys_bpwh b
+        ON b.id = aa.batch_id
+    {where}
+    ORDER BY aa.out_time DESC
+    LIMIT {limit}
+    """
+    return sql, tuple(params)

@@ -1,0 +1,19 @@
+version: '3.8'
+services:
+  consumables:
+    build: .
+    container_name: consumables_prod
+    ports:
+      - "8501:8501"
+    volumes:
+      # CSV只读挂载（宿主机由shell脚本每天更新）
+      - /home/lenovo/info_system/data/csv:/app/data/csv:ro
+      # DB和日志放在家目录（持久化）
+      - /home/lenovo/consumables/data/db:/app/data/db
+      - /home/lenovo/consumables/data/logs:/app/data/logs
+      # 生产配置
+      - /home/lenovo/consumables/.env.production:/app/.env
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
